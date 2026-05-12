@@ -49,6 +49,7 @@ _FONT_FILES = {
 }
 _found: dict[str, str | None] = {}
 _fcache: dict[tuple, ImageFont.FreeTypeFont] = {}
+_img_size_cache: dict[str, tuple[int, int]] = {}
 
 
 def add_font_dir(d: str) -> None:
@@ -239,6 +240,12 @@ _FIN_RE = re.compile(
     r'|\b(?:ARR|GW|MW|ETF)\b'
 )
 
+_TEXT_NORMALIZE = {
+    "파트너쉽": "파트너십",
+    "첫번째": "첫 번째",
+    "Mirantis을": "Mirantis를",
+}
+
 # ─── 배경 이미지 탐색 ─────────────────────────────────────────────────────────
 _IMG_EXT = {'.jpg', '.jpeg', '.png', '.webp'}
 
@@ -265,6 +272,20 @@ def _safe(s: str) -> str:
     return re.sub(r'[^\w가-힣]+', '_', s).strip('_')
 
 
+def _normalize_text(text: str) -> str:
+    for src, dst in _TEXT_NORMALIZE.items():
+        text = text.replace(src, dst)
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def _get_image_size(path: str | Path) -> tuple[int, int]:
+    key = str(path)
+    if key not in _img_size_cache:
+        with Image.open(path) as img:
+            _img_size_cache[key] = img.size
+    return _img_size_cache[key]
+
+
 # ─── 스크립트 파서 ─────────────────────────────────────────────────────────────
 def parse_scripts(path: str | Path) -> dict:
     """
@@ -278,17 +299,17 @@ def parse_scripts(path: str | Path) -> dict:
     for line in lines:
         s = line.strip()
         if not title and s:
-            title = s; continue
+            title = _normalize_text(s); continue
         if s.startswith('🔵') or s.startswith('🔴'):
             if cur: sections.append(cur)
             cur = {
                 'type': 'blue' if s.startswith('🔵') else 'red',
-                'label': re.sub(r'^[🔵🔴]\s*', '', s),
+                'label': _normalize_text(re.sub(r'^[🔵🔴]\s*', '', s)),
                 'bullets': [],
             }
         elif s.startswith('-') and cur is not None:
             b = s[1:].strip()
-            if b: cur['bullets'].append(b)
+            if b: cur['bullets'].append(_normalize_text(b))
     if cur:
         sections.append(cur)
 
@@ -308,6 +329,33 @@ def _pick_hook_bullet(bullets: list[str]) -> str | None:
     return bullets[0] if bullets else None
 
 
+def _compact_cover_hook(hook: str | None, ticker: str) -> str | None:
+    """커버 hook을 더 짧고 강하게 압축한다."""
+    if not hook:
+        return None
+
+    nums = _FIN_RE.findall(hook)
+    if "워런트" in hook or "주식 매입 권리" in hook:
+        amount = nums[0] if nums else None
+        strike = next((n for n in nums[1:] if n.startswith("$")), None)
+        if amount and strike:
+            subject = ticker or "NVIDIA"
+            return f"{subject} 워런트 {amount} · 행사가 {strike}"
+
+    if "ARR" in hook and nums:
+        return f"연간 {nums[0]} ARR 확보"
+
+    if "가이던스" in hook and nums:
+        return f"가이던스 대비 AI 클라우드 매출 {nums[-1]}"
+
+    short = re.sub(r'^[A-Z][A-Z0-9& ]+,?\s*', '', hook)
+    short = short.replace("주식 매입 권리", "워런트")
+    short = short.replace("체결 —", "·")
+    short = short.replace("체결 -", "·")
+    short = re.sub(r'\s+', ' ', short).strip(" .")
+    return short
+
+
 def render_cover(data: dict, assets_dir: Path | None, output_dir: Path) -> None:
     # 티커 키워드로 종목 전용 이미지 우선 탐색 (예: iren_sweetwater.jpg)
     ticker_kws = [data['ticker']] if data['ticker'] else []
@@ -325,42 +373,39 @@ def render_cover(data: dict, assets_dir: Path | None, output_dir: Path) -> None:
     draw = ImageDraw.Draw(bg)
     ticker, title, secs = data['ticker'], data['title'], data['sections']
 
-    # ── 텍스트 블록 높이 사전 계산으로 수직 중앙 정렬 (하단 1/2 구간에 배치) ──
-    tf = fit_font(draw, ticker, MAX_W, 90, "black") if ticker else None
+    # ── 그리드 썸네일 기준: 작은 보조 텍스트는 줄이고 핵심 3요소만 남긴다 ──
+    tf = fit_font(draw, ticker, MAX_W, 110, "black") if ticker else None
     label = secs[0]['label'] if secs else ""
-    lf = fit_font(draw, label, MAX_W, 60, "bold") if label else None
-    hook = _pick_hook_bullet(secs[0]['bullets']) if secs and secs[0]['bullets'] else None
-    hf = fit_font(draw, hook, MAX_W - 8, 38, "bold") if hook else None
+    lf = fit_font(draw, label, MAX_W, 68, "bold") if label else None
+    hook = _compact_cover_hook(
+        _pick_hook_bullet(secs[0]['bullets']) if secs and secs[0]['bullets'] else None,
+        ticker,
+    )
+    hf = fit_font(draw, hook, MAX_W - 8, 44, "bold") if hook else None
 
-    block_h = 40  # title line
-    if tf:    block_h += text_h(draw, ticker, tf) + 12
-    if lf:    block_h += text_h(draw, label,  lf) + 18
-    block_h += 38  # "핵심 포인트 N가지"
-    if hf and hook: block_h += text_h(draw, hook, hf) + 10
+    block_h = 0
+    if tf:    block_h += text_h(draw, ticker, tf) + 28
+    if lf:    block_h += text_h(draw, label,  lf) + 22
+    if hf and hook: block_h += 14 + text_h(draw, hook, hf) + 10
 
-    # 배치 시작 y: 하단 영역(y=520~950)에서 블록 수직 중앙
-    area_top, area_bot = 500, 960
+    # 배치 시작 y: 하단 영역에서 더 크게 보이도록 압축 배치
+    area_top, area_bot = 580, 930
     y = max(area_top, (area_top + area_bot - block_h) // 2)
-
-    draw.text((PAD, y), title, font=get_font(28, "regular"), fill=LIGHT_GRAY); y += 44
 
     if ticker and tf:
         draw.text((PAD, y), ticker, font=tf, fill=WHITE)
-        y += text_h(draw, ticker, tf) + 12
+        y += text_h(draw, ticker, tf) + 28
 
     if secs and lf:
         draw.text((PAD, y), label, font=lf, fill=ORANGE)
-        y += text_h(draw, label, lf) + 10
-
-    draw.text((PAD, y), f"핵심 포인트 {len(secs)}가지", font=get_font(34, "regular"), fill=LIGHT_GRAY)
-    y += 44
+        y += text_h(draw, label, lf) + 22
 
     # hook 서브헤드 — 가장 강렬한 수치 불릿 (WHITE + ORANGE 수치 강조)
     if hook and hf:
         # 얇은 오렌지 구분선 후 hook 텍스트
-        draw.rectangle([PAD, y, PAD + 60, y + 2], fill=ORANGE)
-        y += 10
-        draw_highlighted_text(draw, hook, PAD, y, hf, get_font(38, "bold"), MAX_W, gap=8)
+        draw.rectangle([PAD, y, PAD + 84, y + 3], fill=ORANGE)
+        y += 14
+        draw_highlighted_text(draw, hook, PAD, y, hf, get_font(44, "bold"), MAX_W, gap=10)
 
     bg = add_logo_badge(bg)
     out = output_dir / "slide01_cover.jpg"
@@ -394,6 +439,43 @@ def _pick_summary_bullet(bullets: list[str], body_bullets: list[str]) -> str | N
     return None
 
 
+def _rewrite_summary_text(sec_type: str, label: str, bullets: list[str], selected: str | None) -> str | None:
+    """요약 박스를 본문 복사가 아닌 한 줄 해석으로 재작성한다."""
+    label_l = label.lower()
+    joined = " ".join(bullets)
+
+    if "mirantis" in label_l:
+        return "HW 중심 구조에서 SW까지 밸류체인 확장"
+    if "nostrum" in label_l:
+        return "유럽 진출로 3대륙 전력 파이프라인 완성"
+    if "5gw" in label_l and ("워런트" in joined or "주식 매입 권리" in joined):
+        return "NVIDIA도 IREN 성장 업사이드에 직접 연동"
+    if "60mw" in label_l or "$3.4b" in label_l:
+        return "핵심은 60MW 자체보다 200MW+ 증설 옵션"
+    if sec_type == "red" and "gpu 공급 병목" in label_l:
+        return "단기 실적보다 GPU 공급 정상화 시점이 핵심 변수"
+    if sec_type == "red" and "horizon" in label_l:
+        return "일정 지연이지만 연말 매출화 가이던스는 유지"
+
+    if selected and selected not in bullets[:3]:
+        return selected
+    return None
+
+
+def _should_use_full_bg(bg_path: Path | None, n_bullets: int) -> bool:
+    """좁은 제품컷이나 저해상도 이미지는 full-bleed로 처리해 어색한 strip을 피한다."""
+    if bg_path is None:
+        return False
+    if n_bullets <= 3:
+        return True
+
+    iw, ih = _get_image_size(bg_path)
+    aspect = iw / ih if ih else 1
+    low_res = iw < 1200 or ih < 700
+    near_square = aspect < 1.45
+    return n_bullets <= 4 and (low_res or near_square)
+
+
 def _estimate_bullet_height(draw, bullet: str, base_f, max_w: int, gap: int) -> int:
     """불릿 하나가 차지할 예상 픽셀 높이 (줄바꿈 포함)."""
     lh = text_h(draw, "가Ag", base_f) + gap
@@ -418,10 +500,10 @@ def render_content_slide(sec: dict, idx: int,
 
     # 불릿 ≤ 3이면 전체 배경 이미지 + 하단 그라데이션 (cover 스타일)
     # 불릿 4+이면 상단 스트립 이미지 + 검정 본문 영역
-    FULL_BG_MODE = (n_bullets <= 3) and bg_path is not None
+    FULL_BG_MODE = _should_use_full_bg(bg_path, n_bullets)
 
     if FULL_BG_MODE:
-        bg = load_bg(str(bg_path), darken=0.40)
+        bg = load_bg(str(bg_path), darken=0.48 if n_bullets >= 4 else 0.40)
         bg = add_bottom_gradient(bg, height=580)
         bg = add_top_gradient(bg, height=180)
         content_top = 440  # 하단 절반 시작
@@ -460,13 +542,14 @@ def render_content_slide(sec: dict, idx: int,
     hl_f   = get_font(body_sz, "bold")
 
     summary_bullet = _pick_summary_bullet(bullets, body_bullets)
+    summary_text = _rewrite_summary_text(sec_type, label, bullets, summary_bullet)
 
     sum_f = get_font(31, "bold")
     BOX_H = 0
-    if summary_bullet:
+    if summary_text:
         box_max_w = W - 40 * 2 - 20 * 2
         # 박스 높이 추정
-        words = summary_bullet.split()
+        words = summary_text.split()
         lines_cnt = 1; cw = 0; prefix = "→  "
         for w in words:
             ww = text_w(draw, prefix + w + " ", sum_f) if not cw else text_w(draw, w + " ", sum_f)
@@ -481,12 +564,12 @@ def render_content_slide(sec: dict, idx: int,
     y = y_start
 
     # 가용 공간에서 헤더+divider+박스 고정 높이를 빼고 남은 공간을 bullet 사이 GAP으로 분배
-    fixed_h = header_h + 14 + DIVIDER_H + (BOX_H + 16 if summary_bullet else 0)
+    fixed_h = header_h + 14 + DIVIDER_H + (BOX_H + 16 if summary_text else 0)
     bullet_base_h = sum(_estimate_bullet_height(draw, b, base_f, MAX_W, 0) for b in body_bullets)
     avail_for_gaps = BOTTOM_SAFE - y_start - fixed_h - bullet_base_h
     n_gaps = len(body_bullets)
     # summary 없을 때 GAP을 더 키워 빈 공간 흡수
-    gap_max = 28 if summary_bullet else 44
+    gap_max = 28 if summary_text else 44
     GAP = max(18, min(gap_max, avail_for_gaps // n_gaps)) if n_gaps > 0 else 24
 
     draw.text((PAD, y), label, font=sec_font, fill=WHITE)
@@ -501,12 +584,12 @@ def render_content_slide(sec: dict, idx: int,
         draw.text((PAD, y), BULLET_PREFIX, font=pf, fill=LIGHT_GRAY)
         y = draw_highlighted_text(draw, bullet, PAD + prefix_w, y, base_f, hl_f, MAX_W - prefix_w) + GAP
 
-    if summary_bullet:
+    if summary_text:
         # summary box를 bullets 직후 배치, 하단 초과 시 BOTTOM_SAFE 제한
         box_y = min(y + 8, BOTTOM_SAFE - BOX_H - 10)
         box_max_w = W - 40 * 2 - 20 * 2
         prefix = "→  "
-        words = summary_bullet.split()
+        words = summary_text.split()
         raw_lines: list[str] = []
         cur: list[str] = []
         for w in words:
